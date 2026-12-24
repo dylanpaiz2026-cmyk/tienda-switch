@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#d7141f">
+<title>Mi tienda Switch</title>
+<style>
+:root{--bg:#eef0f4;--card:#fff;--ink:#1d2230;--mut:#626a7c;--line:#d5d9e2;--red:#d7141f;--blue:#0077a8;--ok:#14794a;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#171a22;--card:#222633;--ink:#eceef4;--mut:#a3aabb;--line:#373d4d;--blue:#3cc4ee;--ok:#4fd08f;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+header{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:12px 16px;border-top:8px solid;border-image:linear-gradient(90deg,var(--blue) 50%,var(--red) 50%) 1}
+h1{font-size:1.3rem;margin:0}
+main{max-width:860px;margin:auto;padding:0 16px 40px}
+section,article,form{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+#resumen{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+#resumen b{display:block;font-size:1.35rem}
+small,label{color:var(--mut);font-size:.85rem}
+form{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+input,select,button{font:inherit;width:100%;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+button{width:auto;cursor:pointer}
+.main{background:var(--red);border-color:var(--red);color:#fff;font-weight:600}
+#vista{grid-column:1/-1;font-weight:600}
+.fila{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.ok{color:var(--ok)}.mal{color:var(--red)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header><h1>Mi tienda Switch</h1><button id="sesion" hidden>Entrar con Google</button></header>
+<main>
+<p id="aviso">Cargando…</p>
+<div id="app" hidden>
+  <section id="resumen"></section>
+  <form id="f">
+    <label>Nombre del artículo<input name="nombre" required placeholder="Switch OLED blanca"></label>
+    <label>Tipo<select name="tipo"><option>Consola</option><option>Juego</option><option>Accesorio</option><option>Otro</option></select></label>
+    <label>Precio de compra<input name="compra" type="number" min="0" step="0.01" required></label>
+    <label>Gastos extra (envío, reparación)<input name="gastos" type="number" min="0" step="0.01"></label>
+    <label>Precio de venta (vacío si no se ha vendido)<input name="venta" type="number" min="0" step="0.01"></label>
+    <label>Fecha de compra<input name="fcompra" type="date"></label>
+    <label>Fecha de venta<input name="fventa" type="date"></label>
+    <label>Comprado a<input name="proveedor"></label>
+    <label>Vendido a<input name="cliente"></label>
+    <label>Notas o número de serie<input name="notas"></label>
+    <div id="vista"></div>
+    <div><button class="main" id="guardar">Guardar</button> <button type="reset">Limpiar</button></div>
+  </form>
+  <section class="fila">
+    <input id="buscar" placeholder="Buscar por nombre o cliente">
+    <select id="filtro"><option value="">Todos</option><option value="stock">En inventario</option><option value="vendido">Vendidos</option></select>
+    <button id="csv">Descargar Excel (CSV)</button>
+  </section>
+  <div id="lista"></div>
+</div>
+</main>
+
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {getAuth,GoogleAuthProvider,signInWithPopup,signOut,onAuthStateChanged} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {getFirestore,collection,doc,addDoc,setDoc,deleteDoc,onSnapshot} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+// 1) PEGA AQUÍ los datos de tu proyecto de Firebase
+const firebaseConfig = {
+  apiKey: "AIzaSyCMZeP2xun2_lgZfFKpvZ7lvri37xZ0V4E",
+  authDomain: "switch-b-7adfe.firebaseapp.com",
+  projectId: "switch-b-7adfe",
+  appId: "1:817108882946:web:1a7c68485069843accf91b"
+};
+const MONEDA = "C$"; // cambia a "US$" si vendes en dólares
+
+const $ = s => document.querySelector(s);
+const f = $("#f");
+let datos = [], editando = null, col = null, parar = null;
+
+const dinero = n => MONEDA + " " + n.toLocaleString("es-NI",{minimumFractionDigits:2,maximumFractionDigits:2});
+const vendido = r => r.venta !== null;
+const costo = r => r.compra + r.gastos;
+const ganancia = r => r.venta - costo(r);
+const pct = (g,base) => base > 0 ? (g / base * 100).toFixed(1) + "%" : "—";
+
+function el(tag, texto, clase){
+  const e = document.createElement(tag);
+  e.textContent = texto; if(clase) e.className = clase;
+  return e;
+}
+function leer(){
+  const d = Object.fromEntries(new FormData(f));
+  d.compra = Number(d.compra) || 0;
+  d.gastos = Number(d.gastos) || 0;
+  d.venta = d.venta === "" ? null : Number(d.venta);
+  return d;
+}
+function vista(){
+  const r = leer();
+  $("#vista").textContent = vendido(r)
+    ? `Ganancia: ${dinero(ganancia(r))} | ${pct(ganancia(r),costo(r))} sobre el costo | margen ${pct(ganancia(r),r.venta)}`
+    : `Invertido: ${dinero(costo(r))}`;
+}
+function limpiar(){ editando = null; f.reset(); $("#guardar").textContent = "Guardar"; setTimeout(vista); }
+
+function pintar(){
+  const v = datos.filter(vendido), s = datos.filter(r => !vendido(r));
+  const suma = (a,fn) => a.reduce((t,r) => t + fn(r), 0);
+  const g = suma(v,ganancia);
+  $("#resumen").replaceChildren(...[
+    ["Ganancia total", dinero(g)],
+    ["Porcentaje sobre costo", pct(g,suma(v,costo))],
+    ["Total vendido", dinero(suma(v,r=>r.venta))],
+    ["Total comprado con gastos", dinero(suma(datos,costo))],
+    ["Dinero en inventario", dinero(suma(s,costo))],
+    ["Vendidos / en inventario", `${v.length} / ${s.length}`]
+  ].map(([t,n]) => { const d = el("div",""); d.append(el("small",t), el("b",n)); return d; }));
+
+  const q = $("#buscar").value.toLowerCase(), fil = $("#filtro").value;
+  const ver = datos.filter(r =>
+    `${r.nombre} ${r.cliente} ${r.proveedor} ${r.notas}`.toLowerCase().includes(q) &&
+    (!fil || (fil === "vendido") === vendido(r)));
+  $("#lista").replaceChildren(...ver.map(r => {
+    const a = el("article",""), top = el("div","","fila"), bot = el("div","","fila");
+    top.append(el("strong",`${r.nombre} (${r.tipo})`),
+      vendido(r) ? el("strong",`${dinero(ganancia(r))} · ${pct(ganancia(r),costo(r))}`, ganancia(r) < 0 ? "mal" : "ok")
+                 : el("span","En inventario"));
+    const b1 = el("button","Editar"), b2 = el("button","Borrar"), bs = el("div","");
+    b1.onclick = () => {
+      editando = r.id;
+      for(const c of f.elements) if(c.name) c.value = r[c.name] ?? "";
+      $("#guardar").textContent = "Guardar cambios"; vista(); f.scrollIntoView();
+    };
+    b2.onclick = () => { if(confirm(`¿Borrar "${r.nombre}"?`)) deleteDoc(doc(col,r.id)).catch(e => alert("No se pudo borrar: " + e.message)); };
+    bs.append(b1," ",b2);
+    bot.append(el("small",`Compra ${dinero(r.compra)}, gastos ${dinero(r.gastos)}${vendido(r) ? ", venta " + dinero(r.venta) : ""}. ${r.fcompra} ${r.fventa ? "a " + r.fventa : ""} ${r.cliente}`), bs);
+    a.append(top,bot); return a;
+  }));
+  if(!ver.length) $("#lista").append(el("p","No hay artículos para mostrar. Agrega el primero arriba."));
+}
+
+f.oninput = vista;
+f.onreset = () => { editando = null; $("#guardar").textContent = "Guardar"; setTimeout(vista); };
+f.onsubmit = e => {
+  e.preventDefault();
+  const r = leer();
+  const p = editando ? setDoc(doc(col,editando), r) : addDoc(col, r);
+  p.catch(err => alert("No se pudo guardar: " + err.message));
+  limpiar();
+};
+$("#buscar").oninput = $("#filtro").onchange = pintar;
+$("#csv").onclick = () => {
+  const campos = ["nombre","tipo","compra","gastos","venta","ganancia","porcentaje","fcompra","fventa","proveedor","cliente","notas"];
+  const celda = x => {
+    let t = String(x ?? "");
+    if(typeof x === "string" && /^[=+\-@]/.test(t)) t = "'" + t;
+    return `"${t.replace(/"/g,'""')}"`;
+  };
+  const filas = datos.map(r => campos.map(c => celda(
+    c === "ganancia" ? (vendido(r) ? +ganancia(r).toFixed(2) : "") :
+    c === "porcentaje" ? (vendido(r) ? pct(ganancia(r),costo(r)) : "") : r[c])).join(","));
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\ufeff" + [campos.join(","),...filas].join("\n")],{type:"text/csv"}));
+  a.download = "ventas-switch.csv"; a.click();
+};
+
+if(firebaseConfig.apiKey === "PEGA_AQUI"){
+  $("#aviso").textContent = "Falta conectar Firebase: pega tus datos en firebaseConfig dentro de index.html.";
+} else {
+  const app = initializeApp(firebaseConfig), auth = getAuth(app), db = getFirestore(app);
+  $("#sesion").onclick = () => auth.currentUser ? signOut(auth)
+    : signInWithPopup(auth, new GoogleAuthProvider()).catch(e => alert("No se pudo entrar: " + e.message));
+  onAuthStateChanged(auth, u => {
+    if(parar) parar();
+    datos = []; limpiar();
+    $("#sesion").hidden = false;
+    $("#sesion").textContent = u ? "Salir" : "Entrar con Google";
+    $("#app").hidden = !u;
+    $("#aviso").hidden = !!u;
+    $("#aviso").textContent = "Entra con Google para ver tus ventas.";
+    if(!u) return;
+    col = collection(db,"usuarios",u.uid,"articulos");
+    parar = onSnapshot(col, snap => {
+      datos = snap.docs.map(d => ({id:d.id,...d.data()})).sort((a,b) => (b.fcompra||"").localeCompare(a.fcompra||""));
+      pintar();
+    }, e => alert("No se pudieron cargar los datos: " + e.message));
+  });
+}
+</script>
+<script>if("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");</script>
+</body>
+</html>
