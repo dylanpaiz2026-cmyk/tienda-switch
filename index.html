@@ -167,8 +167,26 @@ if(firebaseConfig.apiKey === "PEGA_AQUI"){
   $("#aviso").textContent = "Falta conectar Firebase: pega tus datos en firebaseConfig dentro de index.html.";
 } else {
   const app = initializeApp(firebaseConfig), auth = getAuth(app), db = getFirestore(app);
-  $("#sesion").onclick = () => auth.currentUser ? signOut(auth)
-    : signInWithPopup(auth, new GoogleAuthProvider()).catch(e => alert("No se pudo entrar: " + e.message));
+  const google = new GoogleAuthProvider();
+  google.setCustomParameters({prompt:"select_account"});
+  $("#sesion").onclick = async () => {
+    if(auth.currentUser) return signOut(auth);
+    if(/FBAN|FBAV|Instagram|WhatsApp|Line\/|; wv\)/i.test(navigator.userAgent))
+      return alert("Google no permite entrar desde este navegador. Abre el enlace en Chrome o Safari.");
+    const boton = $("#sesion");
+    boton.disabled = true;
+    try { await signInWithPopup(auth, google); }
+    catch(e){
+      const avisos = {
+        "auth/popup-blocked":"El navegador bloqueó la ventana de Google. Permite las ventanas emergentes e inténtalo otra vez.",
+        "auth/network-request-failed":"No hay conexión a internet. Revisa tu señal e inténtalo otra vez.",
+        "auth/unauthorized-domain":"Falta autorizar este dominio en Firebase."
+      };
+      if(e.code !== "auth/popup-closed-by-user" && e.code !== "auth/cancelled-popup-request")
+        alert(avisos[e.code] || "No se pudo entrar. Código: " + e.code);
+    }
+    finally { boton.disabled = false; }
+  };
   onAuthStateChanged(auth, u => {
     if(parar) parar();
     datos = []; limpiar();
